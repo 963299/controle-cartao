@@ -82,7 +82,7 @@ select option{background:#1a1a1e}
 <div class="tabs">
   <div class="tab ativo" onclick="setTab('resumo')">Resumo</div>
   <div class="tab" onclick="setTab('lancar')">Lançar</div>
-  <div class="tab" onclick="setTab('fatura')">Fatura</div>
+  <div class="tab" onclick="setTab('fatura')">Importar</div>
   <div class="tab" onclick="setTab('pessoas')">Pessoas</div>
 </div>
 
@@ -132,13 +132,20 @@ select option{background:#1a1a1e}
 <!-- FATURA -->
 <div class="secao" id="tab-fatura">
   <div class="fsec" id="fatura-upload-box">
-    <div class="ftitle">importar fatura em pdf</div>
-    <label class="filepick" id="filepick" for="faturaFile">📄 Toque para escolher o PDF da fatura</label>
-    <input type="file" id="faturaFile" accept="application/pdf" style="display:none" onchange="onFaturaSelecionada()"/>
-    <button class="btnadd" id="btnAnalisar" onclick="analisarFatura()" disabled style="margin-top:12px">ANALISAR FATURA COM IA</button>
-    <div class="aviso">A IA lê o PDF e organiza os gastos por titular (quem fez cada compra), na ordem em que aparecem na fatura. Faturas muito extensas podem vir parcialmente na primeira leitura — confira antes de confirmar.</div>
+    <div class="ftitle">passo 1 · peça a leitura ao claude</div>
+    <div class="aviso" style="margin-top:0;margin-bottom:10px;text-align:left">Escolha o tipo de documento, envie o PDF pro Claude numa conversa e cole o prompt que apareceu abaixo. Copie a resposta dele (sem editar) e cole no campo do passo 2.</div>
+    <div class="frow">
+      <button class="btnadd" style="background:var(--accent2)" onclick="inserirTipo('fatura')">📄 INSERIR FATURA</button>
+      <button class="btnadd" style="background:var(--accent3)" onclick="inserirTipo('extrato')">🏦 INSERIR EXTRATO</button>
+    </div>
+    <textarea id="promptTexto" readonly placeholder="Toque em um dos botões acima para gerar o prompt" style="min-height:150px;font-size:.7rem"></textarea>
+    <button class="btnadd" onclick="copiarPrompt()" style="margin-top:8px">COPIAR PROMPT</button>
+
+    <div class="ftitle" style="margin-top:20px">passo 2 · cole a resposta do claude</div>
+    <textarea id="faturaTexto" placeholder="Cole aqui o texto que o Claude devolveu" style="min-height:120px"></textarea>
+    <button class="btnadd" onclick="parseTextoFatura()" style="margin-top:8px">PROCESSAR TEXTO</button>
+    <div class="aviso">Isso mantém o app funcionando 100% offline no seu celular — só o passo 1 precisa de conversa com o Claude, os dados nunca saem do seu aparelho depois disso.</div>
   </div>
-  <div id="fatura-loading" style="display:none"><div class="loadbox">Lendo a fatura...</div></div>
   <div id="fatura-preview" style="display:none">
     <div class="fsec">
       <div class="ftitle">confira antes de importar</div>
@@ -165,8 +172,7 @@ select option{background:#1a1a1e}
 var CORES=['#c8f135','#ff6b35','#35b8ff','#b035ff','#ff35a8','#35ffd4','#ffd435','#ff3535'];
 var parcelarAtivo=false;
 var filtroAtivo=null;
-var faturaExtraida=[]; // itens crus vindos da IA, antes de confirmar
-var faturaBase64=null;
+var faturaExtraida=[]; // itens crus vindos do texto colado, antes de confirmar
 
 // ---- STORAGE ----
 function spessoas(p){localStorage.setItem('cc_p',JSON.stringify(p));}
@@ -359,55 +365,64 @@ function enviarZapPessoa(){
   window.open('https://wa.me/?text='+encodeURIComponent(msg),'_blank');
 }
 
-// ---- IMPORTAR FATURA ----
-function onFaturaSelecionada(){
-  var f=document.getElementById('faturaFile').files[0];
-  if(!f)return;
-  document.getElementById('filepick').textContent='📄 '+f.name;
-  document.getElementById('filepick').classList.add('temarquivo');
-  var reader=new FileReader();
-  reader.onload=function(){
-    faturaBase64=reader.result.split(',')[1];
-    document.getElementById('btnAnalisar').disabled=false;
-  };
-  reader.readAsDataURL(f);
+// ---- IMPORTAR FATURA/EXTRATO (via texto colado, gerado pelo Claude no chat) ----
+var PROMPT_FATURA='Analise o PDF da fatura de cartão de crédito que enviei e extraia todas as compras. Ignore: saldo anterior, pagamento da própria fatura, anuidade, encargos financeiros, IOF, juros e total geral.\n\n'+
+  'Para cada compra, gere uma linha no formato exato abaixo, uma por lançamento, sem markdown:\n'+
+  'TITULAR | DD/MM/AAAA | Descrição | valor | parcela_atual/parcela_total\n\n'+
+  'Use como TITULAR o nome do titular ou adicional do cartão. Agrupe as linhas por titular, na ordem em que aparecem na fatura (todas as compras de um titular antes de passar para o próximo). Se não for parcelado, use 1/1. Use ponto como separador decimal (ex: 123.45). Se o ano de cada lançamento não estiver explícito, infira pelas datas de fechamento/período da fatura e explique essa inferência em uma frase antes de começar a lista de linhas.';
+
+var PROMPT_EXTRATO='Analise o PDF do extrato bancário que enviei e extraia apenas as SAÍDAS de dinheiro (compras no débito, PIX enviado, saques, boletos pagos). Ignore entradas/créditos (salário, PIX recebido, depósito, transferência entre contas do próprio titular), saldo e totais.\n\n'+
+  'Para cada saída, gere uma linha no formato exato abaixo, uma por lançamento, sem markdown:\n'+
+  'TITULAR | DD/MM/AAAA | Descrição | valor | 1/1\n\n'+
+  'Use como TITULAR o nome do titular da conta. Ordene as linhas na ordem em que aparecem no extrato. Use ponto como separador decimal (ex: 123.45). Se o ano não estiver explícito, infira pelo período do extrato e explique essa inferência em uma frase antes de começar a lista de linhas.';
+
+function inserirTipo(tipo){
+  document.getElementById('promptTexto').value = tipo==='extrato' ? PROMPT_EXTRATO : PROMPT_FATURA;
+  copiarPrompt();
 }
 
-async function analisarFatura(){
-  if(!faturaBase64){alert('Escolha o PDF primeiro.');return;}
-  document.getElementById('fatura-upload-box').style.display='none';
-  document.getElementById('fatura-loading').style.display='block';
-  try{
-    var prompt='Você vai receber o PDF de uma fatura de cartão de crédito brasileira. Extraia TODOS os lançamentos (compras) e devolva APENAS um JSON válido, sem markdown, sem texto antes ou depois, no formato:\n'+
-      '[{"titular":"nome do titular ou adicional como aparece na fatura","data":"DD/MM/AAAA","descricao":"descrição da compra","valor":123.45,"parcela_atual":1,"parcela_total":1}]\n'+
-      'Regras: mantenha a ordem em que aparecem na fatura, agrupadas por titular (todas as compras de um titular antes de passar para o próximo, na ordem em que os titulares aparecem na fatura). Se a compra não for parcelada, use parcela_atual:1 e parcela_total:1. Se não conseguir identificar o titular, use "Não identificado". Não inclua total da fatura, pagamentos, anuidade ou encargos financeiros, apenas compras.';
-    var resp=await fetch('https://api.anthropic.com/v1/messages',{
-      method:'POST',
-      headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({
-        model:'claude-sonnet-4-6',
-        max_tokens:1000,
-        messages:[{
-          role:'user',
-          content:[
-            {type:'document',source:{type:'base64',media_type:'application/pdf',data:faturaBase64}},
-            {type:'text',text:prompt}
-          ]
-        }]
-      })
+function copiarPrompt(){
+  var txt=document.getElementById('promptTexto').value;
+  if(!txt){alert('Toque em "Inserir Fatura" ou "Inserir Extrato" primeiro.');return;}
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(txt).then(function(){
+      alert('Prompt copiado! Cole numa conversa com o Claude junto com o PDF.');
+    }).catch(function(){
+      document.getElementById('promptTexto').select();
+      alert('Não copiou automático — selecionei o texto, copie manualmente (Ctrl+C ou aperte e segure).');
     });
-    var data=await resp.json();
-    var textoResposta=(data.content||[]).map(function(c){return c.text||'';}).join('\n');
-    var limpo=textoResposta.replace(/```json|```/g,'').trim();
-    var parsed=JSON.parse(limpo);
-    if(!Array.isArray(parsed)||parsed.length===0){throw new Error('vazio');}
-    faturaExtraida=parsed;
-    renderPreviewFatura();
-  }catch(e){
-    alert('Não consegui ler essa fatura automaticamente. Tente novamente ou lance manualmente. Detalhe: '+e.message);
-    cancelarFatura();
+  }else{
+    document.getElementById('promptTexto').select();
+    alert('Selecionei o texto do prompt — copie manualmente.');
   }
-  document.getElementById('fatura-loading').style.display='none';
+}
+
+function parseTextoFatura(){
+  var txt=document.getElementById('faturaTexto').value.trim();
+  if(!txt){alert('Cole o texto que o Claude devolveu primeiro.');return;}
+  var linhas=txt.split('\n').map(function(l){return l.trim();}).filter(Boolean);
+  var itens=[];
+  linhas.forEach(function(l){
+    var partes=l.split('|').map(function(p){return p.trim();});
+    if(partes.length<5)return; // linha fora do formato, pula
+    var parcParts=partes[4].split('/');
+    var valorNum=parseFloat(partes[3].replace(',','.'));
+    itens.push({
+      titular:partes[0],
+      data:partes[1],
+      descricao:partes[2],
+      valor:isNaN(valorNum)?0:valorNum,
+      parcela_atual:parseInt(parcParts[0])||1,
+      parcela_total:parseInt(parcParts[1])||1
+    });
+  });
+  if(itens.length===0){
+    alert('Não reconheci nenhuma linha no formato TITULAR | DATA | DESCRIÇÃO | VALOR | PARCELA. Confira se colou o texto certo.');
+    return;
+  }
+  faturaExtraida=itens;
+  renderPreviewFatura();
+  document.getElementById('fatura-upload-box').style.display='none';
 }
 
 function matchPessoa(nomeTitular){
@@ -480,14 +495,11 @@ function confirmarImportacaoFatura(){
 }
 
 function cancelarFatura(){
-  faturaExtraida=[];faturaBase64=null;
+  faturaExtraida=[];
   document.getElementById('fatura-upload-box').style.display='block';
   document.getElementById('fatura-preview').style.display='none';
   document.getElementById('fatura-lista-preview').innerHTML='';
-  document.getElementById('faturaFile').value='';
-  document.getElementById('filepick').textContent='📄 Toque para escolher o PDF da fatura';
-  document.getElementById('filepick').classList.remove('temarquivo');
-  document.getElementById('btnAnalisar').disabled=true;
+  document.getElementById('faturaTexto').value='';
 }
 
 // ---- INIT ----
